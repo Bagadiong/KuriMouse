@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+build/
+*.xcuserstate
+DerivedData/
+.DS_Store
+
+# Private planning notes (kept locally, not published)
+PLAN.md
