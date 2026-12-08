@@ -216,7 +216,7 @@ struct ScrollingPane: View {
                                      set: { v in model.updateInput { $0.smoothScrolling = v } })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Glide like a trackpad or Magic Mouse")
-                        Text("Each wheel notch becomes a smooth glide that eases to a stop. Flick the wheel quickly to scroll further; scroll the other way to stop the page.")
+                        Text("Each wheel notch becomes a smooth glide that eases to a stop. It scrolls the same distance as macOS, with the same speed-up when you scroll quickly; scroll the other way to stop the page.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -232,7 +232,7 @@ struct ScrollingPane: View {
             }
             Card(title: "Speed", systemImage: "gauge.with.dots.needle.33percent") {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("How far one notch of the wheel scrolls").foregroundStyle(.secondary)
+                    Text("How far the wheel scrolls compared with macOS (1.00× = same as macOS)").foregroundStyle(.secondary)
                     Spacer()
                     Text(String(format: "%.2f×", model.editing.input.scrollSpeed)).font(.title2.monospacedDigit().bold())
                 }

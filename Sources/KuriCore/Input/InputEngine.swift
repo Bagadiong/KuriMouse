@@ -31,8 +31,6 @@ public final class InputEngine: @unchecked Sendable {
     private var smooth = SmoothScrollModel(tau: 0.18)
     private var smoothTimer: DispatchSourceTimer?
     private let smoothQueue = DispatchQueue(label: "KuriMouse.SmoothScroll", qos: .userInteractive)
-    private var phases = ScrollPhaseSequencer()
-    private var newNotches = false
     private var smoothLast: TimeInterval = 0
     private var pixelRemainder = (x: 0.0, y: 0.0)
 
@@ -165,12 +163,13 @@ public final class InputEngine: @unchecked Sendable {
         lock.lock()
         let hadGesture = gesture != nil
         gesture = nil
+        let wasGliding = smoothTimer != nil
         smooth.stop()
         smoothTimer?.cancel()
         smoothTimer = nil
-        let closing = phases.finish()
+        pixelRemainder = (0, 0)
         lock.unlock()
-        for step in closing { Self.postScroll(x: 0, y: 0, pixelX: 0, pixelY: 0, phase: step.scrollPhase, momentum: step.momentumPhase) }
+        if wasGliding { Self.postGlideEnd() }
         if hadGesture { CGAssociateMouseAndMouseCursorPosition(1) }
         guard let port = tap else { return }
         CGEvent.tapEnable(tap: port, enable: false)
@@ -197,12 +196,14 @@ public final class InputEngine: @unchecked Sendable {
             // Continuous = trackpad / Magic Mouse; leave those alone.
             guard event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 else { return event }
             if settings.smoothScrolling {
+                // macOS has already worked out how far this notch scrolls, with its own
+                // acceleration, in pixels. Glide exactly that far (times the speed setting).
                 let sign = settings.reverseMouseScroll ? -1.0 : 1.0
-                let y = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * sign
-                let x = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2)) * sign
+                let y = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) * sign
+                let x = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)) * sign
                 guard x != 0 || y != 0 else { return event }
-                smooth.addNotches(x: x, y: y, speed: settings.scrollSpeed, at: ProcessInfo.processInfo.systemUptime)
-                newNotches = true
+                smooth.add(x: SmoothScrollModel.distance(macOSPixels: x, speed: settings.scrollSpeed),
+                           y: SmoothScrollModel.distance(macOSPixels: y, speed: settings.scrollSpeed))
                 startSmoothTimerLocked()
                 return nil // replaced by the gliding stream
             }
@@ -293,8 +294,6 @@ public final class InputEngine: @unchecked Sendable {
         smoothLast = now
         let (dx, dy) = smooth.advance(dt: dt)
         let done = !smooth.isActive
-        let steps = phases.frame(newInput: newNotches, finished: done)
-        newNotches = false
         if done {
             smoothTimer?.cancel()
             smoothTimer = nil
@@ -308,28 +307,48 @@ public final class InputEngine: @unchecked Sendable {
         if done { pixelRemainder = (0, 0) }
         lock.unlock()
 
-        for step in steps {
-            if step.carriesDelta {
-                Self.postScroll(x: dx, y: dy, pixelX: Int32(px), pixelY: Int32(py), phase: step.scrollPhase, momentum: step.momentumPhase)
-            } else {
-                Self.postScroll(x: 0, y: 0, pixelX: 0, pixelY: 0, phase: step.scrollPhase, momentum: step.momentumPhase)
-            }
+        if px != 0 || py != 0, let e = Self.makeScrollEvent(pixelX: Int32(px), pixelY: Int32(py)) {
+            Self.post(e)
+        }
+        if done { Self.postGlideEnd() }
+    }
+
+    private static func post(_ e: CGEvent) {
+        if let loc = CGEvent(source: nil)?.location { e.location = loc }
+        e.post(tap: .cghidEventTap)
+    }
+
+    /// Tell apps the scroll is over. Without phases, Chrome only ends a scroll after 500 ms of
+    /// silence, so snapping feeds (Reels, Shorts) waited before settling. An empty touch-and-release
+    /// ends it at once; it carries no movement, so AppKit pages don't move or stretch.
+    private static func postGlideEnd() {
+        for e in glideEndEvents() { post(e) }
+    }
+
+    static func glideEndEvents() -> [CGEvent] {
+        [Int64(1), 4].compactMap { phase -> CGEvent? in // began, ended
+            guard let e = makeScrollEvent(pixelX: 0, pixelY: 0) else { return nil }
+            e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            return e
         }
     }
 
-    /// A continuous, phased scroll event: apps treat it like trackpad scrolling.
-    static func postScroll(x: Double, y: Double, pixelX: Int32, pixelY: Int32, phase: Int64, momentum: Int64) {
-        guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: pixelY, wheel2: pixelX, wheel3: 0) else { return }
+    /// One frame of the glide as a continuous (pixel-precise) scroll event with no gesture or
+    /// momentum phase. Apps scroll by exactly these pixels and stop cleanly at a page's edge.
+    /// Phased events (finger down, then momentum) must not be used: AppKit ignores the distance
+    /// in momentum events it didn't create, so pages crawled and then jumped.
+    static func makeScrollEvent(pixelX: Int32, pixelY: Int32) -> CGEvent? {
+        guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: pixelY, wheel2: pixelX, wheel3: 0) else { return nil }
         e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
-        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
-        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: y)
-        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: x)
+        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        // Whole pixels only, in both fields, so every app sees the same distance; fractions carry to the next frame.
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(pixelY))
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(pixelX))
         e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(pixelY))
         e.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pixelX))
         e.setIntegerValueField(.eventSourceUserData, value: marker)
-        if let loc = CGEvent(source: nil)?.location { e.location = loc }
-        e.post(tap: .cghidEventTap)
+        return e
     }
 
     // MARK: Gestures
@@ -394,3 +413,4 @@ private func inputEngineCallback(proxy: CGEventTapProxy, type: CGEventType, even
     let engine = Unmanaged<InputEngine>.fromOpaque(refcon).takeUnretainedValue()
     return engine.handle(type: type, event: event).map { Unmanaged.passUnretained($0) }
 }
+

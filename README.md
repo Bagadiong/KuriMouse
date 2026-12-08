@@ -70,10 +70,34 @@ Cooler Master, ZOWIE, Glorious, Pulsar, Lamzu, Finalmouse, VAXEE, Endgame Gear, 
 
 ## Install
 
+### Download (easiest)
+
+1. Go to the [latest release](https://github.com/Bagadiong/KuriMouse/releases/latest) and
+   download `KuriMouse-<version>.dmg`. It runs on Apple Silicon and Intel Macs.
+2. Open the downloaded file and drag **KuriMouse** onto the **Applications** folder.
+3. Open KuriMouse from Applications. The first time, macOS says it can't verify the app,
+   because KuriMouse isn't notarized by Apple (that needs a paid Apple Developer account).
+   To open it anyway:
+   - **macOS 15 or later:** click **Done**, then go to **System Settings → Privacy & Security**,
+     scroll down, and click **Open Anyway** next to the KuriMouse message. Confirm once more.
+   - **macOS 14:** right-click KuriMouse in Applications, choose **Open**, then **Open** again.
+
+   You only need to do this once.
+
+To check the download, compare its checksum with the `.sha256` file on the release page:
+
+```bash
+shasum -a 256 ~/Downloads/KuriMouse-*.dmg
+```
+
+> After updating to a new version, macOS may ask for the Accessibility permission again,
+> because downloaded builds aren't signed with a fixed developer certificate. Turn KuriMouse
+> off and on again in **Privacy & Security → Accessibility** if buttons or scrolling stop working.
+
 ### Build from source
 
 ```bash
-git clone https://github.com/<your-account>/KuriMouse.git
+git clone https://github.com/Bagadiong/KuriMouse.git
 cd KuriMouse
 scripts/build-app.sh --install
 ```
@@ -87,6 +111,7 @@ Other build options:
 scripts/build-app.sh            # build only, into ./build/KuriMouse.app
 scripts/build-app.sh debug      # debug build
 KURI_SIGN_IDENTITY=<sha1> scripts/build-app.sh --install   # pick a signing certificate
+scripts/make-release.sh         # universal installer for GitHub Releases, in ./build/release
 ```
 
 **About signing:** the script uses the first "Apple Development" or "Developer ID" certificate
@@ -137,8 +162,10 @@ other computers.
 - **Pointer:** move the speed slider or drag the response line. Click **Use macOS Setting**
   (or **Use Raw 1:1** when acceleration is off) to go back to the macOS speed. Acceleration on/off is a system-wide switch that only System Settings can change;
   KuriMouse shows its state and opens the right page for you.
-- **Scrolling:** reverse the wheel, change speed, and turn on smooth scrolling. The
-  smoothness slider goes from snappy to floaty.
+- **Scrolling:** reverse the wheel, change speed, and turn on smooth scrolling. Smooth
+  scrolling covers the same distance as macOS, with macOS's own speed-up when you scroll
+  quickly; it just glides there. Speed 1.00× matches macOS. The smoothness slider goes from
+  snappy to floaty.
 - **Buttons & Gestures:** pick what each button does. To use gestures, choose a gesture
   button, then hold it and move: ←/→ switch desktops, ↑ Mission Control, ↓ App windows.
   A press without moving still works as a normal click.
@@ -235,7 +262,7 @@ Sources/
   kuri/                Command-line diagnostics tool
 Tests/KuriCoreTests/   Unit tests
 Resources/             Info.plist and app icon
-scripts/               build-app.sh, make-icon.swift
+scripts/               build-app.sh, make-release.sh, make-icon.swift
 ```
 
 ## Development
@@ -253,8 +280,11 @@ Technical notes:
 - Pointer speed is set per device through `IOHIDEventSystemClient` (`HIDMouseAcceleration`).
 - Button, scroll and gesture handling uses a `CGEventTap` on its own thread. Events posted by
   KuriMouse are tagged, so they are never processed twice.
-- Smooth scrolling posts continuous, phased scroll events (touch, then momentum) at the
-  display's refresh rate, the same shape a trackpad produces.
+- Smooth scrolling takes the pixel distance macOS has already calculated for each wheel notch
+  (including macOS's scroll acceleration), multiplies it by the speed setting, and turns it
+  into a short glide, posted as continuous
+  (pixel-precise) scroll events at the display's refresh rate, so every app scrolls exactly
+  that distance and stops cleanly at the end of a page.
 
 ## Known limits
 

@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Testing
 @testable import KuriCore
 
@@ -385,38 +386,42 @@ struct SmoothScrollTests {
         return (tx, ty, frames)
     }
 
-    @Test func oneNotchScrollsExactlyOneStep() {
+    @Test func oneNotchGlidesExactlyTheMacOSDistance() {
         var m = SmoothScrollModel(tau: 0.18)
-        m.addNotches(x: 0, y: 1, speed: 1, at: 0)
+        m.add(x: 0, y: SmoothScrollModel.distance(macOSPixels: 42, speed: 1))
         let r = Self.glide(&m)
-        #expect(abs(r.y - SmoothScrollModel.pixelsPerNotch) < 1e-9) // nothing lost or added
+        #expect(abs(r.y - 42) < 1e-9) // nothing lost or added
         #expect(r.frames > 10)  // spread over many frames: a glide, not a jump
         #expect(r.frames < 200) // and it ends
     }
 
+    @Test func followsMacOSAccelerationWithoutAddingItsOwn() {
+        // A fast burst recorded from a real wheel: macOS pixels per notch, notches 8-17 ms apart.
+        let burst = [-13.0, -54, -74, -86, -95]
+        var m = SmoothScrollModel(tau: 0.18)
+        for p in burst { m.add(x: 0, y: SmoothScrollModel.distance(macOSPixels: p, speed: 1)) }
+        #expect(abs(Self.glide(&m).y - burst.reduce(0, +)) < 1e-9)
+    }
+
+    @Test func speedScalesAndSlowNotchStillMoves() {
+        #expect(SmoothScrollModel.distance(macOSPixels: -40, speed: 0.5) == -20)
+        #expect(SmoothScrollModel.distance(macOSPixels: 1, speed: 0.25) == 1) // never less than 1 px
+        #expect(SmoothScrollModel.distance(macOSPixels: 0, speed: 2) == 0)
+    }
+
     @Test func easesOut() {
         var m = SmoothScrollModel(tau: 0.18)
-        m.addNotches(x: 0, y: -1, speed: 1, at: 0)
+        m.add(x: 0, y: -48)
         let first = abs(m.advance(dt: 1.0 / 120).y)
         for _ in 0..<20 { _ = m.advance(dt: 1.0 / 120) }
         let later = abs(m.advance(dt: 1.0 / 120).y)
         #expect(first > later) // fast start, gentle stop
     }
 
-    @Test func quickNotchesScrollFurther() {
-        var slow = SmoothScrollModel(tau: 0.18)
-        slow.addNotches(x: 0, y: 1, speed: 1, at: 0)
-        slow.addNotches(x: 0, y: 1, speed: 1, at: 0.5)
-        var fast = SmoothScrollModel(tau: 0.18)
-        fast.addNotches(x: 0, y: 1, speed: 1, at: 0)
-        fast.addNotches(x: 0, y: 1, speed: 1, at: 0.03)
-        #expect(Self.glide(&fast).y > Self.glide(&slow).y)
-    }
-
     @Test func reversingCatchesThePage() {
         var m = SmoothScrollModel(tau: 0.18)
-        for i in 0..<5 { m.addNotches(x: 0, y: 1, speed: 1, at: Double(i)) }
-        m.addNotches(x: 0, y: -1, speed: 1, at: 10)
+        for _ in 0..<5 { m.add(x: 0, y: 48) }
+        m.add(x: 0, y: -10)
         #expect(Self.glide(&m).y < 0) // the big downward glide was cancelled
     }
 
@@ -468,79 +473,44 @@ struct GestureTests {
     }
 }
 
-@Suite("Scroll phases")
-struct ScrollPhaseTests {
-    /// (scrollPhase, momentumPhase) pairs for readability.
-    static func pairs(_ steps: [ScrollPhaseStep]) -> [[Int64]] { steps.map { [$0.scrollPhase, $0.momentumPhase] } }
-
-    @Test func notchThenGlideIsTouchThenMomentum() {
-        var s = ScrollPhaseSequencer()
-        #expect(Self.pairs(s.frame(newInput: true, finished: false)) == [[1, 0]])          // touch began
-        #expect(Self.pairs(s.frame(newInput: false, finished: false)) == [[4, 0], [0, 1]]) // touch ended, momentum begins
-        #expect(Self.pairs(s.frame(newInput: false, finished: false)) == [[0, 2]])         // coasting
-        #expect(Self.pairs(s.frame(newInput: false, finished: true)) == [[0, 2], [0, 3]])  // last move, momentum end
-        #expect(s.state == .idle)
+@Suite("Smooth scroll events")
+struct SmoothScrollEventTests {
+    @Test func glideEventsHaveNoGestureOrMomentumPhase() throws {
+        // AppKit ignores the distance in momentum events it didn't create, and a "finger down"
+        // phase lets pages stretch past their edge. Glide frames must be plain continuous scrolls.
+        let e = try #require(InputEngine.makeScrollEvent(pixelX: 0, pixelY: -7))
+        #expect(e.getIntegerValueField(.scrollWheelEventIsContinuous) == 1)
+        #expect(e.getIntegerValueField(.scrollWheelEventScrollPhase) == 0)
+        #expect(e.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0)
+        #expect(e.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -7)
+        #expect(e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == -7)
+        #expect(e.getIntegerValueField(.eventSourceUserData) == InputEngine.marker)
     }
 
-    @Test func mostOfTheGlideIsMomentum() {
-        // Simulate a full floaty glide from one notch: almost every moving frame must be momentum,
-        // so macOS never treats a long glide as a finger held down at the page edge.
-        var model = SmoothScrollModel(tau: SmoothScrollModel.tau(forSmoothness: 1))
-        var seq = ScrollPhaseSequencer()
-        model.addNotches(x: 0, y: 1, speed: 1, at: 0)
-        var newInput = true
-        var touchFrames = 0, momentumFrames = 0
+    @Test func glideEndsWithAnEmptyTouchAndRelease() {
+        // Lets Chrome end the scroll (and snap Reels/Shorts) at once instead of after 500 ms.
+        let end = InputEngine.glideEndEvents()
+        #expect(end.map { $0.getIntegerValueField(.scrollWheelEventScrollPhase) } == [1, 4])
+        for e in end {
+            #expect(e.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0)
+            #expect(e.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 0)
+            #expect(e.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0)
+            #expect(e.getIntegerValueField(.eventSourceUserData) == InputEngine.marker)
+        }
+    }
+
+    @Test func wholeGlideAddsUpToTheNotchDistance() {
+        // Carrying fractions frame to frame, the whole pixels sent equal the distance asked for.
+        var model = SmoothScrollModel(tau: SmoothScrollModel.tau(forSmoothness: 0.4))
+        model.add(x: 0, y: SmoothScrollModel.distance(macOSPixels: -48, speed: 0.62))
+        var carry = 0.0, sent = 0.0
         while model.isActive {
-            _ = model.advance(dt: 1.0 / 120)
-            for step in seq.frame(newInput: newInput, finished: !model.isActive) where step.carriesDelta {
-                if step.scrollPhase != 0 { touchFrames += 1 } else { momentumFrames += 1 }
-            }
-            newInput = false
+            carry += model.advance(dt: 1.0 / 120).y
+            let px = carry.rounded(.towardZero)
+            carry -= px
+            sent += px
         }
-        #expect(touchFrames == 1)
-        #expect(momentumFrames > 20)
-        #expect(seq.state == .idle)
-    }
-
-    @Test func newNotchCatchesTheGlide() {
-        var s = ScrollPhaseSequencer()
-        _ = s.frame(newInput: true, finished: false)
-        _ = s.frame(newInput: false, finished: false)
-        #expect(Self.pairs(s.frame(newInput: true, finished: false)) == [[0, 3], [1, 0]]) // end momentum, new touch
-    }
-
-    @Test func stoppingClosesOpenPhase() {
-        var s = ScrollPhaseSequencer()
-        _ = s.frame(newInput: true, finished: false)
-        #expect(Self.pairs(s.finish()) == [[4, 0]])
-        _ = s.frame(newInput: true, finished: false)
-        _ = s.frame(newInput: false, finished: false)
-        #expect(Self.pairs(s.finish()) == [[0, 3]])
-        #expect(s.finish().isEmpty)
-    }
-
-    @Test func everyPhaseIsClosed() {
-        // Random notch patterns always end idle with balanced began/ended and begin/end.
-        for seed in 0..<50 {
-            var rng = SystemRandomNumberGenerator()
-            var model = SmoothScrollModel(tau: 0.2)
-            var seq = ScrollPhaseSequencer()
-            var all: [ScrollPhaseStep] = []
-            var t = 0.0
-            for frame in 0..<400 {
-                var input = false
-                if frame < 200, Int.random(in: 0..<12, using: &rng) == 0 {
-                    model.addNotches(x: 0, y: Bool.random() ? 1 : -1, speed: 1, at: t)
-                    input = true
-                }
-                _ = model.advance(dt: 1.0 / 120)
-                t += 1.0 / 120
-                if input || seq.state != .idle { all += seq.frame(newInput: input, finished: !model.isActive) }
-            }
-            all += seq.finish()
-            #expect(all.filter { $0.scrollPhase == 1 }.count == all.filter { $0.scrollPhase == 4 }.count, "seed \(seed)")
-            #expect(all.filter { $0.momentumPhase == 1 }.count == all.filter { $0.momentumPhase == 3 }.count, "seed \(seed)")
-        }
+        #expect(abs(sent - (-48 * 0.62)) < 1)
     }
 }
 
